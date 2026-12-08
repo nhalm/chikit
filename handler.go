@@ -157,10 +157,14 @@ func handleSync(ctx context.Context, cfg *config, next http.Handler, w http.Resp
 				canonlog.ErrorAdd(ctx, fmt.Errorf("panic: %v", rec))
 			}
 		}
-		flushCanonlog(ctx, cfg, state, r, start)
 		if state.markWritten() {
-			writeResponse(w, state)
+			if err := writeResponse(w, state); err != nil {
+				if cfg.canonlog {
+					canonlog.ErrorAdd(ctx, fmt.Errorf("failed to write response: %w", err))
+				}
+			}
 		}
+		flushCanonlog(ctx, cfg, state, r, start)
 	}()
 	next.ServeHTTP(w, r)
 }
@@ -190,17 +194,25 @@ func handleWithTimeout(parentCtx context.Context, cfg *config, next http.Handler
 	select {
 	case <-done:
 		handlePanic(parentCtx, cfg, state, panicVal)
-		flushCanonlog(parentCtx, cfg, state, r, start)
 		if state.markWritten() {
-			writeResponse(w, state)
+			if err := writeResponse(w, state); err != nil {
+				if cfg.canonlog {
+					canonlog.ErrorAdd(parentCtx, fmt.Errorf("failed to write response: %w", err))
+				}
+			}
 		}
+		flushCanonlog(parentCtx, cfg, state, r, start)
 
 	case <-ctx.Done():
 		state.mu.Lock()
 		state.err = ErrGatewayTimeout
 		state.mu.Unlock()
 		if state.markWritten() {
-			writeResponse(w, state)
+			if err := writeResponse(w, state); err != nil {
+				if cfg.canonlog {
+					canonlog.ErrorAdd(parentCtx, fmt.Errorf("failed to write response: %w", err))
+				}
+			}
 		}
 		waitForGrace(parentCtx, cfg, r, done, panicVal)
 		flushCanonlog(parentCtx, cfg, state, r, start)
@@ -320,7 +332,12 @@ func ActiveHandlerCount() int {
 	return int(activeHandlerCount.Load())
 }
 
-func writeResponse(w http.ResponseWriter, state *State) {
+// writeResponse writes the accumulated state to the response writer.
+// Status codes, headers and the response body are exactly as set by the
+// handler. Returns the error from writing the response body, if any. A
+// failed write means the client connection is gone, so there is no
+// fallback response to send.
+func writeResponse(w http.ResponseWriter, state *State) error {
 	state.mu.Lock()
 	defer state.mu.Unlock()
 
@@ -335,13 +352,17 @@ func writeResponse(w http.ResponseWriter, state *State) {
 		if err := json.NewEncoder(buf).Encode(errorResponse{Error: state.err}); err != nil {
 			w.Header().Set("Content-Type", "text/plain")
 			w.WriteHeader(http.StatusInternalServerError)
-			w.Write([]byte("Internal server error"))
-			return
+			if _, err := w.Write([]byte("Internal server error")); err != nil {
+				return err
+			}
+			return nil
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(state.err.Status)
-		w.Write(buf.Bytes())
-		return
+		if _, err := w.Write(buf.Bytes()); err != nil {
+			return err
+		}
+		return nil
 	}
 
 	if state.body != nil {
@@ -349,16 +370,21 @@ func writeResponse(w http.ResponseWriter, state *State) {
 		if err := json.NewEncoder(buf).Encode(state.body); err != nil {
 			w.Header().Set("Content-Type", "text/plain")
 			w.WriteHeader(http.StatusInternalServerError)
-			w.Write([]byte("Internal server error"))
-			return
+			if _, err := w.Write([]byte("Internal server error")); err != nil {
+				return err
+			}
+			return nil
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(state.status)
-		w.Write(buf.Bytes())
-		return
+		if _, err := w.Write(buf.Bytes()); err != nil {
+			return err
+		}
+		return nil
 	}
 
 	if state.status != 0 {
 		w.WriteHeader(state.status)
 	}
+	return nil
 }
