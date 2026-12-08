@@ -654,6 +654,57 @@ func TestWithCanonlog_PanicLogging(t *testing.T) {
 	}
 }
 
+func TestHandler_WriteError(t *testing.T) {
+	writeErr := errors.New("connection closed")
+
+	t.Run("error_response_write_fails", func(t *testing.T) {
+		handler := Handler()(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			SetError(r, ErrNotFound.With("User not found"))
+		}))
+
+		req := httptest.NewRequest(http.MethodGet, "/", http.NoBody)
+		rec := &failingWriteRecorder{
+			ResponseRecorder: httptest.NewRecorder(),
+			writeErr:         writeErr,
+		}
+
+		handler.ServeHTTP(rec, req) // must not panic
+
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("expected status %d to be written before the failing write, got %d", http.StatusNotFound, rec.Code)
+		}
+	})
+
+	t.Run("body_write_fails", func(t *testing.T) {
+		handler := Handler()(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			SetResponse(r, http.StatusOK, map[string]string{"status": "ok"})
+		}))
+
+		req := httptest.NewRequest(http.MethodGet, "/", http.NoBody)
+		rec := &failingWriteRecorder{
+			ResponseRecorder: httptest.NewRecorder(),
+			writeErr:         writeErr,
+		}
+
+		handler.ServeHTTP(rec, req) // must not panic
+
+		if rec.Code != http.StatusOK {
+			t.Errorf("expected status %d to be written before the failing write, got %d", http.StatusOK, rec.Code)
+		}
+	})
+}
+
+// failingWriteRecorder implements http.ResponseWriter by delegating to a
+// *httptest.ResponseRecorder, but its Write always fails.
+type failingWriteRecorder struct {
+	*httptest.ResponseRecorder
+	writeErr error
+}
+
+func (w *failingWriteRecorder) Write(_ []byte) (int, error) {
+	return 0, w.writeErr
+}
+
 func TestHandler_Timeout_Fires(t *testing.T) {
 	handler := Handler(WithTimeout(50 * time.Millisecond))(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		select {
